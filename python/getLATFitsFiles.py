@@ -21,12 +21,25 @@ def runShellCommand(string,echo=False):
         pass
     pass
 
+SOURCES = ('slac', 'fssc', 'auto')
+
 class astrowrap():
-    ''' Emulate the astroserver using the datacatalog at SLAC '''
-    def __init__(self, verbose = True,  wdir    = 'WDIR'):
+    ''' Emulate the astroserver using the datacatalog at SLAC.
+    source (default: env ASTROWRAP_SOURCE, else 'slac'):
+      slac  datacat + xrootd at SLAC (as before)
+      fssc  the FSSC weekly files (see fssc.py: SOURCE class and above only!)
+      auto  SLAC; if any of the SLAC files cannot be read, the whole range from the FSSC
+            (never a mix: the SLAC files also contain the TRANSIENT classes, the FSSC ones don't)
+    FSSC weekly files are cached in env ASTROWRAP_FSSC_CACHE, else <wdir>/fssc_weekly.'''
+    def __init__(self, verbose = True,  wdir    = 'WDIR', source = None):
         print('Initializing astrowrap...wdir=',wdir)
         self.wdir  = wdir
         self.verbose = verbose
+        self.source = (source or os.getenv('ASTROWRAP_SOURCE') or 'slac').lower()
+        if self.source not in SOURCES:
+            raise ValueError('astrowrap: source must be one of %s, not %s' % (SOURCES, self.source))
+        self.fssc_cache = os.getenv('ASTROWRAP_FSSC_CACHE') or os.path.join(wdir, 'fssc_weekly')
+        self.failed = []            # SLAC files that could not be copied in the last getFiles()
         pass
 
 
@@ -88,6 +101,7 @@ class astrowrap():
         mylist.sort()
 
         path_list=[]
+        self.failed=[]
         
         shortName = fileListName[fileListName.rfind('/')+1:]    
         baseName= '%s_%06i.fits' 
@@ -100,7 +114,11 @@ class astrowrap():
             else:
                 cmd = 'cp %s %s' % (ele.strip(),newFileName)
                 pass
-            runShellCommand(cmd,0)            
+            # check the copy: an unreadable file (xrootd I/O error) leaves no or a partial file
+            if subprocess.call(cmd, shell=True) != 0 or not os.path.exists(newFileName):
+                print('astrowrap: WARNING: could not copy %s' % ele.strip())
+                self.failed.append(ele.strip())
+                pass
             path_list.append(newFileName)
             pass
         return path_list
@@ -120,7 +138,14 @@ class astrowrap():
         file_out_path='%s/%s' %(self.wdir,file_out_name)
         if os.path.exists(file_out_path) and not overwrite:return file_out_path
         # ################################
+        if self.source == 'fssc':
+            return self.getFilesFSSC(tstart, tend, group, file_out_path, outfile)
         path_list = self.getFiles(self.getDataCatalogList(tstart,tend,group,logicalPath))
+        if self.failed and self.source == 'auto':
+            print('astrowrap: %d of %d SLAC files unreadable: taking %s %.0f-%.0f from the FSSC instead'
+                  % (len(self.failed), len(path_list), group, tstart, tend))
+            runShellCommand('rm -rf %s/tmp' % self.wdir, self.verbose)
+            return self.getFilesFSSC(tstart, tend, group, file_out_path, outfile)
         if len(path_list)==0:
                 file_out_path = None
         elif len(path_list)==1:
@@ -136,6 +161,14 @@ class astrowrap():
         tmpdir = '%s/tmp' %(self.wdir)
         runShellCommand('rm -rf %s' % tmpdir,self.verbose)
         return file_out_path
+
+    def getFilesFSSC(self, tstart, tend, group, file_out_path, outfile=None):
+        import fssc
+        res = fssc.get_range(tstart, tend, group, file_out_path, self.fssc_cache, verbose=self.verbose)
+        if res is not None and outfile is not None:
+            runShellCommand('mv %s %s' % (res, outfile))
+            res = outfile
+        return res
     
 if __name__=='__main__':
     import os,sys
@@ -155,13 +188,15 @@ if __name__=='__main__':
     parser.add_argument('--type',type=str,help='Type of the files',choices=['FT2', 'FT2SECONDS', 'FT1','EXTENDEDFT1'],required=True)
     parser.add_argument('--verbose',type=bool,help='Verbose or silent output',  choices=[0,1],required=False,default=0)
     parser.add_argument('--overwrite',type=bool,help='Overwrite if existsing?', choices=[0,1],required=False,default=0)
+    parser.add_argument('--source',type=str,help='slac (datacat+xrootd), fssc (FSSC weekly files, SOURCE class and above only) or auto (FSSC if a SLAC file is unreadable). Default: $ASTROWRAP_SOURCE or slac',choices=SOURCES,required=False,default=None)
     args=parser.parse_args()
     if args.minTimestamp<args.maxTimestamp: 
-        aw=astrowrap(args.verbose,args.wdir)
+        aw=astrowrap(args.verbose,args.wdir,source=args.source)
         flag=False
         if os.path.exists(args.outfile): flag=aw.checkFile(args.outfile,args.minTimestamp,args.maxTimestamp)
         if (flag==False or args.overwrite):
             file_out_path=aw.getFilesDataCatalog(args.minTimestamp,args.maxTimestamp, args.type, logicalPath=_logicalPath,overwrite=args.overwrite)
+            if file_out_path is None: sys.exit('no data found')
             runShellCommand('mv %s %s' %(file_out_path,args.outfile))
             pass
         pass

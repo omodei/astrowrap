@@ -52,3 +52,18 @@ Note that no extra selection are made, so the FT1 files will always contain the 
 
 To decide which FT1 you need to retrieve, please ahve a look here:
 https://fermi.gsfc.nasa.gov/ssc/data/analysis/documentation/Cicerone/Cicerone_Data/LAT_DP.html
+
+## Data source: SLAC or FSSC
+`--source` (or the environment variable **ASTROWRAP_SOURCE**, or `astrowrap(source=...)` in python) chooses where the data come from:
+
+* `slac` (default): datacat + xrootd at SLAC, as before. A file that cannot be read is now reported (`astrowrap: WARNING: could not copy ...`).
+* `fssc`: the FSSC weekly files at HEASARC (`python/fssc.py`), cut to the requested time range.
+* `auto`: SLAC, but if any SLAC file in the range cannot be read, the **whole** range is taken from the FSSC.
+
+**The FSSC photon files (also the "extended" ones) contain only the SOURCE class and above** (`evclass=128` and tighter); for those classes the events are identical to the SLAC ones (checked column by column). TRANSIENT classes (TRANSIENT020E, TRANSIENT010E, TRANSIENT015S, ...) are only in the SLAC files. For this reason `auto` never mixes SLAC and FSSC events in one file. FT2 and 1 s FT2 are identical in both.
+
+The weekly files are cached in **ASTROWRAP_FSSC_CACHE** (default `<wdir>/fssc_weekly`); point several jobs to the same directory to download each week once. Sizes per week: extended FT1 ~0.4 GB, FT1 ~0.1 GB, 1 s FT2 ~0.08 GB, FT2 ~3 MB. The file of the current week is updated by the FSSC a few times a day (a few hours behind real time); a cached copy that stops before the requested end is downloaded again.
+
+```
+getLATFitsFiles.py --wdir TMP/SRC --outfile TMP/pippo_ft1_ext.fits --minTimestamp 565660805.000 --maxTimestamp 565747205.000 --type EXTENDEDFT1 --source auto
+```

@@ -1,0 +1,159 @@
+#!/usr/bin/env python
+"""
+LAT data from the FSSC weekly files (HEASARC), as an alternative to the SLAC datacat + xrootd.
+
+    type (datacat group)  FSSC weekly product
+    EXTENDEDFT1           weekly/extended/lat_extend_weekly_wNNN_p305_v001.fits
+    FT1                   weekly/photon/lat_photon_weekly_wNNN_p305_v001.fits
+    FT2SECONDS            weekly/1s_spacecraft/lat_1sec_spacecraft_weekly_wNNN_p310_v001.fits
+    FT2                   weekly/spacecraft/lat_spacecraft_weekly_wNNN_p310_v001.fits
+
+IMPORTANT: the FSSC photon files (also the "extended" ones) contain only the SOURCE class and
+above (EVENT_CLASS bit 7). The SLAC EXTENDEDFT1 files also contain the TRANSIENT classes. Events
+selected with evclass=128 (P8R3_SOURCE) or tighter are identical in the two; TRANSIENT020E,
+TRANSIENT010E, TRANSIENT015S, ... cannot be taken from the FSSC.
+
+Weekly files are kept in a cache directory (ASTROWRAP_FSSC_CACHE, default <wdir>/fssc_weekly) and
+reused. The file of the current week grows during the week (FSSC updates it a few times a day): a
+cached weekly file that does not reach the requested stop time is downloaded again.
+Sizes: extended ~0.4 GB/week, photon ~0.1 GB, 1 s spacecraft ~0.08 GB, spacecraft ~3 MB.
+"""
+import os
+import sys
+
+import numpy as np
+from astropy.io import fits
+
+FSSC_URL = os.getenv('ASTROWRAP_FSSC_URL', 'https://heasarc.gsfc.nasa.gov/FTP/fermi/data/lat/weekly')
+PRODUCTS = {                    # group: (sub dir, file pattern, data extension)
+    'EXTENDEDFT1': ('extended', 'lat_extend_weekly_w%03d_p305_v001.fits', 'EVENTS'),
+    'FT1': ('photon', 'lat_photon_weekly_w%03d_p305_v001.fits', 'EVENTS'),
+    'FT2SECONDS': ('1s_spacecraft', 'lat_1sec_spacecraft_weekly_w%03d_p310_v001.fits', 'SC_DATA'),
+    'FT2': ('spacecraft', 'lat_spacecraft_weekly_w%03d_p310_v001.fits', 'SC_DATA'),
+}
+# FSSC weeks start on Thursdays 00:00 UTC; week 9 starts at MET 239155200 (checked on the headers).
+# Leap seconds move the edges by a few s: weeks are matched with a margin and checked on TSTART/TSTOP.
+WEEK0_MET, WEEK0, WEEK_S, MARGIN = 239155200.0, 9, 604800.0, 120.0
+
+
+def week_of(met):
+    return WEEK0 + int((met - WEEK0_MET) // WEEK_S)
+
+
+def _tstop(path):
+    try:
+        return fits.getheader(path, 0)['TSTOP']
+    except Exception:
+        return None                                     # unreadable/truncated: download again
+
+
+def download(group, week, cache, need_until=None, verbose=True):
+    """path of the weekly file (downloaded if not cached, or if the cached one stops before
+    need_until), or None if the FSSC does not have it (yet)."""
+    import requests
+    sub, pattern, _ = PRODUCTS[group]
+    name = pattern % week
+    dest = os.path.join(cache, name)
+    if os.path.exists(dest):
+        t = _tstop(dest)
+        if t is not None and (need_until is None or t >= need_until - MARGIN):
+            return dest
+    os.makedirs(cache, exist_ok=True)
+    url = '%s/%s/%s' % (FSSC_URL, sub, name)
+    if verbose:
+        print('astrowrap/fssc: downloading %s' % url, flush=True)
+    part = '%s.part%d' % (dest, os.getpid())            # several jobs may share the cache
+    with requests.get(url, stream=True, timeout=120) as r:
+        if r.status_code == 404:
+            return dest if os.path.exists(dest) else None
+        r.raise_for_status()
+        with open(part, 'wb') as f:
+            for block in r.iter_content(1 << 22):
+                f.write(block)
+    os.chmod(part, 0o644)                               # readable by all, whatever the job's umask
+    os.replace(part, dest)
+    return dest
+
+
+def cut(group, weekly_files, t0, t1, dest):
+    """write the rows of the weekly file(s) in [t0, t1) to dest (FT1: TIME in range; FT2: the
+    intervals overlapping it); returns the number of rows."""
+    ext = PRODUCTS[group][2]
+    hdus = [fits.open(w, memmap=True) for w in weekly_files]
+    try:
+        parts, gtis = [], []
+        for h in hdus:
+            d = h[ext].data
+            if ext == 'EVENTS':
+                m = (d['TIME'] >= t0) & (d['TIME'] < t1)
+            else:
+                m = (d['STOP'] > t0) & (d['START'] < t1)
+            parts.append(d[m])
+            if 'GTI' in h:
+                g = h['GTI'].data
+                gtis += [(max(a, t0), min(b, t1)) for a, b in zip(g['START'], g['STOP']) if b > t0 and a < t1]
+        first = hdus[0]
+        # join column by column through the decoded arrays: np.concatenate of FITS_rec copies the
+        # raw storage, where logical columns are 'T'/'F' bytes (so 'F' would read back as True)
+        cols = [fits.Column(name=c.name, format=c.format, unit=c.unit, dim=c.dim,
+                            array=np.concatenate([p[c.name] for p in parts]))
+                for c in first[ext].columns]
+        table = fits.BinTableHDU.from_columns(cols, header=first[ext].header.copy(), name=ext)
+        rows = table.data
+        out = [fits.PrimaryHDU(header=first[0].header.copy()), table]
+        if 'GTI' in first:
+            out.append(fits.BinTableHDU.from_columns(
+                [fits.Column(name='START', format='D', unit='s', array=[a for a, _ in gtis]),
+                 fits.Column(name='STOP', format='D', unit='s', array=[b for _, b in gtis])],
+                header=first['GTI'].header.copy(), name='GTI'))
+        if ext == 'SC_DATA' and len(rows):              # FT2: keep the true span of the rows
+            t0, t1 = float(rows['START'].min()), float(rows['STOP'].max())
+        for hdu in out:
+            hdu.header['TSTART'], hdu.header['TSTOP'] = t0, t1
+        out[0].header['FILENAME'] = os.path.basename(dest)
+        out[0].header['HISTORY'] = 'astrowrap: cut from FSSC weekly %s' % \
+                                   ','.join(os.path.basename(w) for w in weekly_files)
+        fits.HDUList(out).writeto(dest + '.part', overwrite=True, output_verify='silentfix')
+        os.replace(dest + '.part', dest)
+        return len(rows)
+    finally:
+        for h in hdus:
+            h.close()
+
+
+def get_range(tstart, tend, group, outfile, cache, verbose=True):
+    """FSSC data of type `group` for [tstart, tend) written to outfile. Returns outfile, or None if
+    the FSSC has no data in the range. Warns if the FSSC data stop before tend (recent data that
+    the FSSC has not received yet)."""
+    if group not in PRODUCTS:
+        raise ValueError('FSSC: unknown type %s (one of %s)' % (group, ', '.join(PRODUCTS)))
+    weeks = range(week_of(tstart - MARGIN), week_of(tend + MARGIN) + 1)
+    files = [f for f in (download(group, w, cache, need_until=min(tend, (w + 1 - WEEK0) * WEEK_S + WEEK0_MET),
+                                  verbose=verbose) for w in weeks) if f]
+    if not files:
+        print('astrowrap/fssc: no FSSC weekly file for weeks %s' % list(weeks))
+        return None
+    n = cut(group, files, tstart, tend, outfile)
+    if verbose:
+        print('astrowrap/fssc: %s %.0f-%.0f: %d rows from %s' % (group, tstart, tend, n,
+              ', '.join(os.path.basename(f) for f in files)), flush=True)
+    if n == 0:
+        os.remove(outfile)
+        return None
+    last = _tstop(files[-1])
+    if last is not None and last < tend - MARGIN:
+        print('astrowrap/fssc: WARNING: FSSC data stop at MET %.0f, %.0f s before the requested end'
+              % (last, tend - last))
+    return outfile
+
+
+if __name__ == '__main__':
+    import argparse
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('tstart', type=float)
+    p.add_argument('tend', type=float)
+    p.add_argument('type', choices=sorted(PRODUCTS))
+    p.add_argument('outfile')
+    p.add_argument('--cache', default=os.getenv('ASTROWRAP_FSSC_CACHE', 'fssc_weekly'))
+    a = p.parse_args()
+    sys.exit(0 if get_range(a.tstart, a.tend, a.type, a.outfile, a.cache) else 1)
