@@ -50,28 +50,42 @@ def _tstop(path):
 def download(group, week, cache, need_until=None, verbose=True):
     """path of the weekly file (downloaded if not cached, or if the cached one stops before
     need_until), or None if the FSSC does not have it (yet)."""
+    import fcntl
     import requests
     sub, pattern, _ = PRODUCTS[group]
     name = pattern % week
     dest = os.path.join(cache, name)
-    if os.path.exists(dest):
-        t = _tstop(dest)
-        if t is not None and (need_until is None or t >= need_until - MARGIN):
-            return dest
+
+    def cached():
+        t = _tstop(dest) if os.path.exists(dest) else None
+        return t is not None and (need_until is None or t >= need_until - MARGIN)
+
+    if cached():
+        return dest
     os.makedirs(cache, exist_ok=True)
-    url = '%s/%s/%s' % (FSSC_URL, sub, name)
-    if verbose:
-        print('astrowrap/fssc: downloading %s' % url, flush=True)
-    part = '%s.part%d' % (dest, os.getpid())            # several jobs may share the cache
-    with requests.get(url, stream=True, timeout=120) as r:
-        if r.status_code == 404:
-            return dest if os.path.exists(dest) else None
-        r.raise_for_status()
-        with open(part, 'wb') as f:
-            for block in r.iter_content(1 << 22):
-                f.write(block)
-    os.chmod(part, 0o644)                               # readable by all, whatever the job's umask
-    os.replace(part, dest)
+    # Several jobs may want the same week at once: one downloads, the others wait on the lock
+    # and then find the file in the cache.
+    with open(dest + '.lock', 'a') as lock:
+        fcntl.lockf(lock, fcntl.LOCK_EX)
+        if cached():
+            return dest
+        url = '%s/%s/%s' % (FSSC_URL, sub, name)
+        if verbose:
+            print('astrowrap/fssc: downloading %s' % url, flush=True)
+        part = '%s.part%d' % (dest, os.getpid())
+        try:
+            with requests.get(url, stream=True, timeout=120) as r:
+                if r.status_code == 404:
+                    return dest if os.path.exists(dest) else None
+                r.raise_for_status()
+                with open(part, 'wb') as f:
+                    for block in r.iter_content(1 << 22):
+                        f.write(block)
+            os.chmod(part, 0o644)                       # readable by all, whatever the job's umask
+            os.replace(part, dest)
+        finally:
+            if os.path.exists(part):
+                os.remove(part)
     return dest
 
 
