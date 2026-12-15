@@ -57,13 +57,26 @@ https://fermi.gsfc.nasa.gov/ssc/data/analysis/documentation/Cicerone/Cicerone_Da
 `--source` (or the environment variable **ASTROWRAP_SOURCE**, or `astrowrap(source=...)` in python) chooses where the data come from:
 
 * `slac` (default): datacat + xrootd at SLAC, as before. A file that cannot be read is now reported (`astrowrap: WARNING: could not copy ...`).
-* `fssc`: the FSSC weekly files at HEASARC (`python/fssc.py`), cut to the requested time range.
-* `auto`: SLAC, but if any SLAC file in the range cannot be read, the **whole** range is taken from the FSSC.
+* `fssc`: the FSSC. **EXTENDEDFT1** comes from the [LAT Data Query REST API](https://fermi.gsfc.nasa.gov/ssc/data/access/lat/lat_data_query_doc.html) (`python/fssc_query.py`), which keeps the TRANSIENT classes; **FT1, FT2, FT2SECONDS** come from the FSSC weekly files at HEASARC (`python/fssc.py`), cut to the requested time range.
+* `auto`: SLAC, but if any SLAC file in the range cannot be read, the **whole** range is taken from the FSSC (never a mix of the two in one file).
 
-**The FSSC photon files (also the "extended" ones) contain only the SOURCE class and above** (`evclass=128` and tighter); for those classes the events are identical to the SLAC ones (checked column by column). TRANSIENT classes (TRANSIENT020E, TRANSIENT010E, TRANSIENT015S, ...) are only in the SLAC files. For this reason `auto` never mixes SLAC and FSSC events in one file. FT2 and 1 s FT2 are identical in both.
+### EXTENDEDFT1 from the LAT Data Query API
+The "Extended" query output has the events with **E >= 30 MeV in TRANSIENT100 or TRANSIENT015S** (EVENT_CLASS mask 65544). Compared event by event with the SLAC EXTENDEDFT1 files (6 h, all sky):
+
+* TRANSIENT020E, TRANSIENT010E, TRANSIENT015S, SOURCE and tighter: the **same events**, with the same values in every column;
+* not in the FSSC: events below 30 MeV and looser ones (e.g. TRANSIENT100E only), which are only in the SLAC files;
+* the FSSC files have 27 more columns (`Pt*`, `WP8*`, ...).
+
+Server rules: all-sky queries are limited to 24 h (longer ranges are queried in 24 h pieces); a range past the end of the server data is cut there, with a warning. `--roi ra,dec,radius` (or `astrowrap(roi=(ra, dec, radius))`) limits the query to a cone: much smaller and faster than all sky (a 15 deg cone for 6 h: 1 MB instead of 49 MB). The cone only applies to the FSSC query: SLAC and weekly files are always all sky.
+
+Each query piece is cached in `<ASTROWRAP_FSSC_CACHE>/queries/` and reused by later jobs (pieces ending in the last 2 days are not cached: the server may still be receiving data). At most `ASTROWRAP_FSSC_QUERY_SLOTS` (default 2) queries are in flight per cache directory, whatever the number of jobs, and the status is polled every 20 s: the FSSC blocks addresses that poll too often (HTTP 403). Other settings: `ASTROWRAP_FSSC_QUERY_PIECE` (cone queries, default 7 days per piece), `ASTROWRAP_FSSC_QUERY_TIMEOUT` (default 7200 s). `ASTROWRAP_FSSC_EXTENDED=weekly` takes EXTENDEDFT1 from the weekly extended files instead, which have **only the SOURCE class and above**.
+
+### Weekly files
+**The FSSC weekly photon files (also the "extended" ones) contain only the SOURCE class and above** (`evclass=128` and tighter); for those classes the events are identical to the SLAC ones (checked column by column). FT2 and 1 s FT2 are identical in both.
 
 The weekly files are cached in **ASTROWRAP_FSSC_CACHE** (default `<wdir>/fssc_weekly`); point several jobs to the same directory to download each week once. Sizes per week: extended FT1 ~0.4 GB, FT1 ~0.1 GB, 1 s FT2 ~0.08 GB, FT2 ~3 MB. The file of the current week is updated by the FSSC a few times a day (a few hours behind real time); a cached copy that stops before the requested end is downloaded again.
 
 ```
 getLATFitsFiles.py --wdir TMP/SRC --outfile TMP/pippo_ft1_ext.fits --minTimestamp 565660805.000 --maxTimestamp 565747205.000 --type EXTENDEDFT1 --source auto
+getLATFitsFiles.py --wdir TMP/SRC --outfile TMP/crab_ft1_ext.fits --minTimestamp 565660805.000 --maxTimestamp 565747205.000 --type EXTENDEDFT1 --source fssc --roi 83.63,22.01,10
 ```

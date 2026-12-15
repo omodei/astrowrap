@@ -11,7 +11,8 @@ LAT data from the FSSC weekly files (HEASARC), as an alternative to the SLAC dat
 IMPORTANT: the FSSC photon files (also the "extended" ones) contain only the SOURCE class and
 above (EVENT_CLASS bit 7). The SLAC EXTENDEDFT1 files also contain the TRANSIENT classes. Events
 selected with evclass=128 (P8R3_SOURCE) or tighter are identical in the two; TRANSIENT020E,
-TRANSIENT010E, TRANSIENT015S, ... cannot be taken from the FSSC.
+TRANSIENT010E, TRANSIENT015S, ... are not in the weekly files: fssc_query.py takes them from the
+FSSC LAT Data Query API instead (astrowrap does so for EXTENDEDFT1 by default).
 
 Weekly files are kept in a cache directory (ASTROWRAP_FSSC_CACHE, default <wdir>/fssc_weekly) and
 reused. The file of the current week grows during the week (FSSC updates it a few times a day): a
@@ -109,8 +110,11 @@ def cut(group, weekly_files, t0, t1, dest):
         first = hdus[0]
         # join column by column through the decoded arrays: np.concatenate of FITS_rec copies the
         # raw storage, where logical columns are 'T'/'F' bytes (so 'F' would read back as True)
+        # events sorted by TIME, as in the SLAC files (the FSSC query files are not)
+        key = 'TIME' if ext == 'EVENTS' else 'START'
+        order = np.argsort(np.concatenate([p[key] for p in parts]), kind='stable')
         cols = [fits.Column(name=c.name, format=c.format, unit=c.unit, dim=c.dim,
-                            array=np.concatenate([p[c.name] for p in parts]))
+                            array=np.concatenate([p[c.name] for p in parts])[order])
                 for c in first[ext].columns]
         table = fits.BinTableHDU.from_columns(cols, header=first[ext].header.copy(), name=ext)
         rows = table.data
@@ -125,7 +129,7 @@ def cut(group, weekly_files, t0, t1, dest):
         for hdu in out:
             hdu.header['TSTART'], hdu.header['TSTOP'] = t0, t1
         out[0].header['FILENAME'] = os.path.basename(dest)
-        out[0].header['HISTORY'] = 'astrowrap: cut from FSSC weekly %s' % \
+        out[0].header['HISTORY'] = 'astrowrap: cut from FSSC %s' % \
                                    ','.join(os.path.basename(w) for w in weekly_files)
         fits.HDUList(out).writeto(dest + '.part', overwrite=True, output_verify='silentfix')
         os.replace(dest + '.part', dest)
