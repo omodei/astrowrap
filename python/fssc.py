@@ -139,10 +139,11 @@ def cut(group, weekly_files, t0, t1, dest):
             h.close()
 
 
-def get_range(tstart, tend, group, outfile, cache, verbose=True):
+def get_range(tstart, tend, group, outfile, cache, verbose=True, complete=False):
     """FSSC data of type `group` for [tstart, tend) written to outfile. Returns outfile, or None if
     the FSSC has no data in the range. Warns if the FSSC data stop before tend (recent data that
-    the FSSC has not received yet)."""
+    the FSSC has not received yet). complete=True: None (nothing written) unless the weekly files
+    cover the whole range, i.e. every week it overlaps is there and the last one reaches tend."""
     if group not in PRODUCTS:
         raise ValueError('FSSC: unknown type %s (one of %s)' % (group, ', '.join(PRODUCTS)))
     weeks = range(week_of(tstart - MARGIN), week_of(tend + MARGIN) + 1)
@@ -151,6 +152,16 @@ def get_range(tstart, tend, group, outfile, cache, verbose=True):
     if not files:
         print('astrowrap/fssc: no FSSC weekly file for weeks %s' % list(weeks))
         return None
+    if complete:
+        have = set(os.path.basename(f) for f in files)
+        needed = range(week_of(tstart), week_of(tend - 1e-3) + 1)        # weeks overlapping the range
+        missing = [w for w in needed if PRODUCTS[group][1] % w not in have]
+        last = _tstop(files[-1])
+        if missing or last is None or last < tend - MARGIN:
+            print('astrowrap/fssc: %s %.0f-%.0f not complete in the FSSC weekly files (%s)'
+                  % (group, tstart, tend, 'missing weeks %s' % missing if missing else
+                     'data stop at MET %.0f' % (last or 0)), flush=True)
+            return None
     n = cut(group, files, tstart, tend, outfile)
     if verbose:
         print('astrowrap/fssc: %s %.0f-%.0f: %d rows from %s' % (group, tstart, tend, n,

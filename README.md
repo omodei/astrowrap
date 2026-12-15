@@ -63,6 +63,7 @@ https://fermi.gsfc.nasa.gov/ssc/data/analysis/documentation/Cicerone/Cicerone_Da
 
   `ASTROWRAP_FSSC_EXTENDED=query` or `weekly` forces one of the two.
 * `auto`: SLAC, but if any SLAC file in the range cannot be read, the **whole** range is taken from the FSSC (never a mix of the two in one file).
+* `archive`: for the SOURCE class and tighter (`--evclass` 128, 256, 512, 1024, 2048; GtGRB passes the class of its IRF), **the FSSC weekly files first** for every type (FT1, EXTENDEDFT1, FT2, FT2SECONDS): read from the cache, or downloaded into it, so a local archive builds up and later jobs read it from disk without touching SLAC. If the weekly files do not cover the whole range (the current week is a few hours behind real time, a week not published, HEASARC unreachable), the range is taken from SLAC, as `auto`. Other classes (TRANSIENT) or no evclass: exactly as `auto`.
 
 ### EXTENDEDFT1 from the LAT Data Query API
 The "Extended" query output has the events with **E >= 30 MeV in TRANSIENT100 or TRANSIENT015S** (EVENT_CLASS mask 65544). Compared event by event with the SLAC EXTENDEDFT1 files (6 h, all sky):

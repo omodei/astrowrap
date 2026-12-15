@@ -21,7 +21,7 @@ def runShellCommand(string,echo=False):
         pass
     pass
 
-SOURCES = ('slac', 'fssc', 'auto')
+SOURCES = ('slac', 'fssc', 'auto', 'archive')
 # event classes whose events are all in the FSSC weekly files (SOURCE bit set): SOURCE, CLEAN,
 # ULTRACLEAN, ULTRACLEANVETO, SOURCEVETO. Any other class (TRANSIENT*, TRANSIENT015S = 65536, ...)
 # needs the LAT Data Query API.
@@ -42,6 +42,10 @@ class astrowrap():
             tighter, E >= 30 MeV); FT1, FT2, FT2SECONDS from the weekly files (fssc.py)
       auto  SLAC; if any of the SLAC files cannot be read, the whole range from the FSSC
             (never a mix of the two in one file)
+      archive  for evclass SOURCE or tighter (WEEKLY_EVCLASSES): the FSSC weekly files first, every
+            type (FT1, EXTENDEDFT1, FT2, FT2SECONDS), from the cache or downloaded into it, so a local
+            archive builds up and later jobs read it from disk; SLAC if the weekly files do not cover
+            the range (current week not published yet, ...). Other classes or no evclass: as auto.
     evclass = the event class the data are for (e.g. 128 for P8R3_SOURCE). With the FSSC, EXTENDEDFT1
     comes from the weekly extended files (cached, so a local archive builds up) when evclass is
     SOURCE or tighter (WEEKLY_EVCLASSES), else (TRANSIENT classes, or evclass not given) from the
@@ -167,8 +171,13 @@ class astrowrap():
         # ################################
         if self.source == 'fssc':
             return self.getFilesFSSC(tstart, tend, group, file_out_path, outfile)
+        if self.source == 'archive' and self.evclass in WEEKLY_EVCLASSES:
+            res = self.getFilesArchive(tstart, tend, group, file_out_path, outfile)
+            if res is not None:
+                return res
+            print('astrowrap: taking %s %.0f-%.0f from SLAC' % (group, tstart, tend))
         path_list = self.getFiles(self.getDataCatalogList(tstart,tend,group,logicalPath))
-        if self.failed and self.source == 'auto':
+        if self.failed and self.source in ('auto', 'archive'):
             print('astrowrap: %d of %d SLAC files unreadable: taking %s %.0f-%.0f from the FSSC instead'
                   % (len(self.failed), len(path_list), group, tstart, tend))
             runShellCommand('rm -rf %s/tmp' % self.wdir, self.verbose)
@@ -188,6 +197,22 @@ class astrowrap():
         tmpdir = '%s/tmp' %(self.wdir)
         runShellCommand('rm -rf %s' % tmpdir,self.verbose)
         return file_out_path
+
+    def getFilesArchive(self, tstart, tend, group, file_out_path, outfile=None):
+        """source=archive, SOURCE class or tighter: the range from the FSSC weekly files if they
+        cover it all (cached, or downloaded into the cache), else None."""
+        import fssc
+        print('astrowrap: %s from the FSSC weekly files first (archive, evclass %s)' % (group, self.evclass))
+        try:
+            res = fssc.get_range(tstart, tend, group, file_out_path, self.fssc_cache,
+                                 verbose=self.verbose, complete=True)
+        except Exception as e:                       # network, HEASARC down, bad file, ...
+            print('astrowrap: WARNING: FSSC weekly files: %s: %s' % (type(e).__name__, e))
+            res = None
+        if res is not None and outfile is not None:
+            runShellCommand('mv %s %s' % (res, outfile))
+            res = outfile
+        return res
 
     def getFilesFSSC(self, tstart, tend, group, file_out_path, outfile=None):
         if group == 'EXTENDEDFT1':
@@ -223,7 +248,7 @@ if __name__=='__main__':
     parser.add_argument('--type',type=str,help='Type of the files',choices=['FT2', 'FT2SECONDS', 'FT1','EXTENDEDFT1'],required=True)
     parser.add_argument('--verbose',type=bool,help='Verbose or silent output',  choices=[0,1],required=False,default=0)
     parser.add_argument('--overwrite',type=bool,help='Overwrite if existsing?', choices=[0,1],required=False,default=0)
-    parser.add_argument('--source',type=str,help='slac (datacat+xrootd), fssc (FSSC: EXTENDEDFT1 from the LAT Data Query API, TRANSIENT020E and tighter, E>=30 MeV; the rest from the weekly files) or auto (FSSC if a SLAC file is unreadable). Default: $ASTROWRAP_SOURCE or slac',choices=SOURCES,required=False,default=None)
+    parser.add_argument('--source',type=str,help='slac (datacat+xrootd), fssc (FSSC: EXTENDEDFT1 from the LAT Data Query API, TRANSIENT020E and tighter, E>=30 MeV; the rest from the weekly files) auto (FSSC if a SLAC file is unreadable) or archive (SOURCE class and tighter, see --evclass: FSSC weekly files first, cached; otherwise as auto). Default: $ASTROWRAP_SOURCE or slac',choices=SOURCES,required=False,default=None)
     parser.add_argument('--evclass',type=int,help='event class the data are for (e.g. 128): with the FSSC, SOURCE or tighter takes EXTENDEDFT1 from the cached weekly files, else from the LAT Data Query API',required=False,default=None)
     parser.add_argument('--roi',type=str,help='ra,dec,radius (deg): cone for the FSSC query of EXTENDEDFT1 (default all sky; SLAC data are always all sky)',required=False,default=None)
     args=parser.parse_args()
