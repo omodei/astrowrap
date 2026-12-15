@@ -92,39 +92,54 @@ def download(group, week, cache, need_until=None, verbose=True):
 
 def cut(group, weekly_files, t0, t1, dest):
     """write the rows of the weekly file(s) in [t0, t1) to dest (FT1: TIME in range; FT2: the
-    intervals overlapping it); returns the number of rows."""
+    intervals overlapping it), sorted by time; returns the number of rows.
+    Memory: the output table is allocated once and filled one column at a time, so the peak is
+    about one copy of the selected rows plus one column (a 5-day extended FT1 cut from two weekly
+    files used to need several copies, more than the 4 GB of a monitor job)."""
     ext = PRODUCTS[group][2]
     hdus = [fits.open(w, memmap=True) for w in weekly_files]
     try:
-        parts, gtis = [], []
+        sel, keys, gtis = [], [], []
+        key = 'TIME' if ext == 'EVENTS' else 'START'
         for h in hdus:
             d = h[ext].data
             if ext == 'EVENTS':
                 m = (d['TIME'] >= t0) & (d['TIME'] < t1)
             else:
                 m = (d['STOP'] > t0) & (d['START'] < t1)
-            parts.append(d[m])
+            idx = np.nonzero(m)[0]
+            sel.append(idx)
+            keys.append(np.array(d[key][idx]))
             if 'GTI' in h:
                 g = h['GTI'].data
                 gtis += [(max(a, t0), min(b, t1)) for a, b in zip(g['START'], g['STOP']) if b > t0 and a < t1]
         first = hdus[0]
-        # join column by column through the decoded arrays: np.concatenate of FITS_rec copies the
-        # raw storage, where logical columns are 'T'/'F' bytes (so 'F' would read back as True)
-        # events sorted by TIME, as in the SLAC files (the FSSC query files are not)
-        key = 'TIME' if ext == 'EVENTS' else 'START'
-        order = np.argsort(np.concatenate([p[key] for p in parts]), kind='stable')
-        cols = [fits.Column(name=c.name, format=c.format, unit=c.unit, dim=c.dim,
-                            array=np.concatenate([p[c.name] for p in parts])[order])
-                for c in first[ext].columns]
-        table = fits.BinTableHDU.from_columns(cols, header=first[ext].header.copy(), name=ext)
+        nrows = int(sum(len(i) for i in sel))
+        # sorted by time, as in the SLAC files (the FSSC query files are not); usually already sorted
+        allkeys = np.concatenate(keys)
+        order = None if np.all(allkeys[1:] >= allkeys[:-1]) else np.argsort(allkeys, kind='stable')
+        del keys, allkeys
+        # empty output table with the same column definitions (no data attached: a ColDefs taken
+        # from the input file would copy its rows), then one column at a time, through the decoded
+        # arrays (logical columns are 'T'/'F' bytes in the raw storage)
+        defs = fits.ColDefs([fits.Column(name=c.name, format=c.format, unit=c.unit, dim=c.dim,
+                                         null=c.null, bscale=c.bscale, bzero=c.bzero, disp=c.disp)
+                             for c in first[ext].columns])
+        table = fits.BinTableHDU.from_columns(defs, nrows=nrows, header=first[ext].header.copy(), name=ext)
         rows = table.data
+        for c in first[ext].columns:
+            col = np.concatenate([h[ext].data[c.name][i] for h, i in zip(hdus, sel)])
+            rows[c.name][:] = col if order is None else col[order]
+            del col
+            for h in hdus:      # astropy keeps the decoded column (bits, logicals) of the whole weekly file
+                getattr(h[ext].data, '_converted', {}).pop(c.name, None)
         out = [fits.PrimaryHDU(header=first[0].header.copy()), table]
         if 'GTI' in first:
             out.append(fits.BinTableHDU.from_columns(
                 [fits.Column(name='START', format='D', unit='s', array=[a for a, _ in gtis]),
                  fits.Column(name='STOP', format='D', unit='s', array=[b for _, b in gtis])],
                 header=first['GTI'].header.copy(), name='GTI'))
-        if ext == 'SC_DATA' and len(rows):              # FT2: keep the true span of the rows
+        if ext == 'SC_DATA' and nrows:                  # FT2: keep the true span of the rows
             t0, t1 = float(rows['START'].min()), float(rows['STOP'].max())
         for hdu in out:
             hdu.header['TSTART'], hdu.header['TSTOP'] = t0, t1
@@ -133,7 +148,7 @@ def cut(group, weekly_files, t0, t1, dest):
                                    ','.join(os.path.basename(w) for w in weekly_files)
         fits.HDUList(out).writeto(dest + '.part', overwrite=True, output_verify='silentfix')
         os.replace(dest + '.part', dest)
-        return len(rows)
+        return nrows
     finally:
         for h in hdus:
             h.close()
