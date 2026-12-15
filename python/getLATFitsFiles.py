@@ -22,6 +22,17 @@ def runShellCommand(string,echo=False):
     pass
 
 SOURCES = ('slac', 'fssc', 'auto')
+# event classes whose events are all in the FSSC weekly files (SOURCE bit set): SOURCE, CLEAN,
+# ULTRACLEAN, ULTRACLEANVETO, SOURCEVETO. Any other class (TRANSIENT*, TRANSIENT015S = 65536, ...)
+# needs the LAT Data Query API.
+WEEKLY_EVCLASSES = (128, 256, 512, 1024, 2048)
+
+
+def _evclass(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None             # None, 'INDEF', ...: unknown
 
 class astrowrap():
     ''' Emulate the astroserver using the datacatalog at SLAC.
@@ -31,12 +42,14 @@ class astrowrap():
             tighter, E >= 30 MeV); FT1, FT2, FT2SECONDS from the weekly files (fssc.py)
       auto  SLAC; if any of the SLAC files cannot be read, the whole range from the FSSC
             (never a mix of the two in one file)
-    env ASTROWRAP_FSSC_EXTENDED=weekly takes EXTENDEDFT1 from the weekly extended files instead
-    (SOURCE class and above only!).
+    evclass = the event class the data are for (e.g. 128 for P8R3_SOURCE). With the FSSC, EXTENDEDFT1
+    comes from the weekly extended files (cached, so a local archive builds up) when evclass is
+    SOURCE or tighter (WEEKLY_EVCLASSES), else (TRANSIENT classes, or evclass not given) from the
+    LAT Data Query API. env ASTROWRAP_FSSC_EXTENDED=query|weekly forces one of the two.
     roi = (ra, dec, radius_deg) limits the FSSC query to a cone (default: all sky, queried in 24 h
     pieces). It is only used for the FSSC query: SLAC and weekly files are always all sky.
     FSSC files are cached in env ASTROWRAP_FSSC_CACHE, else <wdir>/fssc_weekly.'''
-    def __init__(self, verbose = True,  wdir    = 'WDIR', source = None, roi = None):
+    def __init__(self, verbose = True,  wdir    = 'WDIR', source = None, roi = None, evclass = None):
         print('Initializing astrowrap...wdir=',wdir)
         self.wdir  = wdir
         self.verbose = verbose
@@ -45,9 +58,12 @@ class astrowrap():
             raise ValueError('astrowrap: source must be one of %s, not %s' % (SOURCES, self.source))
         self.fssc_cache = os.getenv('ASTROWRAP_FSSC_CACHE') or os.path.join(wdir, 'fssc_weekly')
         self.roi = tuple(float(x) for x in roi) if roi else None
-        self.fssc_extended = (os.getenv('ASTROWRAP_FSSC_EXTENDED') or 'query').lower()
-        if self.fssc_extended not in ('query', 'weekly'):
+        self.evclass = _evclass(evclass)
+        self.fssc_extended = (os.getenv('ASTROWRAP_FSSC_EXTENDED') or '').lower()
+        if self.fssc_extended not in ('', 'query', 'weekly'):
             raise ValueError('astrowrap: ASTROWRAP_FSSC_EXTENDED must be query or weekly')
+        if not self.fssc_extended:
+            self.fssc_extended = 'weekly' if self.evclass in WEEKLY_EVCLASSES else 'query'
         self.failed = []            # SLAC files that could not be copied in the last getFiles()
         pass
 
@@ -144,7 +160,7 @@ class astrowrap():
         
         runShellCommand('mkdir -p %s' % self.wdir,self.verbose)
         file_out_name='%s_%.0f_%.0f.fits' %(group,tstart,tend)
-        if self.roi and self.source != 'slac' and group == 'EXTENDEDFT1':     # FSSC query: a cone
+        if self.roi and self.source != 'slac' and group == 'EXTENDEDFT1' and self.fssc_extended == 'query':
             file_out_name='%s_%.0f_%.0f_roi%.2f_%.2f_%.1f.fits' %((group,tstart,tend)+self.roi)
         file_out_path='%s/%s' %(self.wdir,file_out_name)
         if os.path.exists(file_out_path) and not overwrite:return file_out_path
@@ -174,6 +190,9 @@ class astrowrap():
         return file_out_path
 
     def getFilesFSSC(self, tstart, tend, group, file_out_path, outfile=None):
+        if group == 'EXTENDEDFT1':
+            print('astrowrap: EXTENDEDFT1 from the FSSC %s (evclass %s)'
+                  % ('LAT Data Query API' if self.fssc_extended == 'query' else 'weekly files', self.evclass))
         if group == 'EXTENDEDFT1' and self.fssc_extended == 'query':
             import fssc_query
             res = fssc_query.get_range(tstart, tend, file_out_path, self.fssc_cache, roi=self.roi,
@@ -205,11 +224,12 @@ if __name__=='__main__':
     parser.add_argument('--verbose',type=bool,help='Verbose or silent output',  choices=[0,1],required=False,default=0)
     parser.add_argument('--overwrite',type=bool,help='Overwrite if existsing?', choices=[0,1],required=False,default=0)
     parser.add_argument('--source',type=str,help='slac (datacat+xrootd), fssc (FSSC: EXTENDEDFT1 from the LAT Data Query API, TRANSIENT020E and tighter, E>=30 MeV; the rest from the weekly files) or auto (FSSC if a SLAC file is unreadable). Default: $ASTROWRAP_SOURCE or slac',choices=SOURCES,required=False,default=None)
+    parser.add_argument('--evclass',type=int,help='event class the data are for (e.g. 128): with the FSSC, SOURCE or tighter takes EXTENDEDFT1 from the cached weekly files, else from the LAT Data Query API',required=False,default=None)
     parser.add_argument('--roi',type=str,help='ra,dec,radius (deg): cone for the FSSC query of EXTENDEDFT1 (default all sky; SLAC data are always all sky)',required=False,default=None)
     args=parser.parse_args()
     if args.minTimestamp<args.maxTimestamp: 
         roi=[float(x) for x in args.roi.split(',')] if args.roi else None
-        aw=astrowrap(args.verbose,args.wdir,source=args.source,roi=roi)
+        aw=astrowrap(args.verbose,args.wdir,source=args.source,roi=roi,evclass=args.evclass)
         flag=False
         if os.path.exists(args.outfile): flag=aw.checkFile(args.outfile,args.minTimestamp,args.maxTimestamp)
         if (flag==False or args.overwrite):
